@@ -1,0 +1,7 @@
+aur.local.json
+.env
+.env.*
+*.log
+*.bak
+*~
+__pycache__/

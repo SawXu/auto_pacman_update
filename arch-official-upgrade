@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+PATH=/usr/bin:/bin
+export PATH
+[ "$(/usr/bin/stat -c '%U:%a' /etc/arch-official-upgrade.conf)" = root:644 ] || exit 1
+. /etc/arch-official-upgrade.conf
+[[ "$SNAPSHOT_LIMIT" =~ ^[1-9][0-9]?$ ]] || exit 1
+[[ "$NEWS_URL" == https://archlinux.org/feeds/news/ ]] || exit 1
+exec 9>/run/lock/arch-official-upgrade.lock
+/usr/bin/flock -n 9 || exit 0
+log(){ /usr/bin/logger -t arch-official-upgrade -- "$*"; }
+notify_user(){
+  local uid runtime target=${NOTIFY_USER:-}
+  [[ -n $target ]] || return 0
+  uid=$(/usr/bin/id -u -- "$target" 2>/dev/null) || return 0
+  runtime=/run/user/$uid
+  [ -S "$runtime/bus" ] && [ -x /usr/bin/notify-send ] || return 0
+  /usr/bin/runuser -u "$target" -- /usr/bin/env XDG_RUNTIME_DIR="$runtime" DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus" /usr/bin/notify-send -- "$1" "$2" || true
+}
+fail(){ log "暂停：$*"; notify_user 'Arch 自动升级已暂停' "$*"; exit 1; }
+[ "$(/usr/bin/id -u)" -eq 0 ] || fail root_required
+refresh_mirrors() (
+  local dest=/etc/pacman.d/mirrorlist tmp first
+  tmp=$(mktemp "${dest}.XXXXXX") || return 1
+  trap 'rm -f -- "$tmp"' EXIT
+  timeout 120 reflector --protocol https --age 12 --latest 5 --sort rate --save "$tmp" || return 1
+  first=$(awk '
+    /^[[:space:]]*(#|$)/ {next}
+    NF!=3 || $1!="Server" || $2!="=" || $3 !~ /^https:\/\/[^[:space:]]+\/\$repo\/os\/\$arch$/ {bad=1; next}
+    ++n==1 {print $3}
+    END {exit (bad || !n || n>5)}' "$tmp") || return 1
+  curl -q -fsSL --proto '=https' --max-time 15 -o /dev/null "${first%%\$repo*}core/os/x86_64/core.db" || return 1
+  chmod 644 "$tmp" && mv -fT -- "$tmp" "$dest" || return 1
+  echo "镜像列表已更新，首选：$first"
+)
+refresh_mirrors || echo '镜像测速或验证失败，沿用原列表' >&2
+news=/run/arch-official-upgrade.news
+/usr/bin/curl --retry 5 --retry-all-errors --retry-delay 10 --fail --silent --show-error --location --max-time 20 --output "$news" "$NEWS_URL" || fail news_fetch_failed
+current=/run/arch-official-upgrade.news.ids
+/usr/bin/python3 - "$news" "$current" <<'PARSE' || fail news_parse_failed
+import sys, xml.etree.ElementTree as ET
+root=ET.parse(sys.argv[1]).getroot(); entries=root.findall('.//item') or root.findall('.//{*}entry'); ids=[]
+for e in entries:
+    ident=(e.findtext('guid') or e.findtext('{*}id') or e.findtext('link') or '').strip()
+    if not ident: raise SystemExit('missing stable news ID')
+    ids.append(ident)
+if not ids: raise SystemExit('empty feed')
+open(sys.argv[2],'w').write(''.join(x+'\n' for x in ids))
+PARSE
+[ -s "$current" ] || fail news_parse_failed
+state=/var/lib/arch-official-upgrade/news.ids
+[ -r "$state" ] || fail news_baseline_missing
+/usr/bin/comm -13 <(/usr/bin/sort "$state") <(/usr/bin/sort "$current") > /run/arch-official-upgrade.new-items || fail news_compare_failed
+if [ -s /run/arch-official-upgrade.new-items ]; then
+  /usr/bin/python3 - "$news" /run/arch-official-upgrade.new-items <<'SHOW' || fail news_parse_failed
+import sys, xml.etree.ElementTree as ET
+root=ET.parse(sys.argv[1]).getroot(); wanted=set(open(sys.argv[2]).read().splitlines())
+for e in root.findall('.//item') + root.findall('.//{*}entry'):
+    ident=(e.findtext('guid') or e.findtext('{*}id') or e.findtext('link') or '').strip()
+    if ident in wanted:
+        print('TITLE: '+(e.findtext('title') or e.findtext('{*}title') or '').strip())
+        link=(e.findtext('link') or next((n.get('href', '') for n in e.findall('{*}link') if n.get('rel', 'alternate') == 'alternate' and n.get('href')), '')).strip()
+        print('LINK: '+link)
+        print('ID: '+ident)
+SHOW
+  log '已展示新条目；逐条审阅后执行：sudo /usr/bin/install -o root -g root -m 600 /run/arch-official-upgrade.news.ids /var/lib/arch-official-upgrade/news.ids；下一次 timer 再检查。'
+  fail news_requires_item_confirmation
+fi
+conf=/run/arch-official-upgrade.pacman.conf
+/usr/bin/awk '
+  /^\[options\]$/ { section="options"; print; next }
+  /^\[core\]$/ { section="core"; print; next }
+  /^\[extra\]$/ { section="extra"; print; next }
+  /^\[/ { section=""; next }
+  section == "options" || section == "core" || section == "extra" { print }
+' /etc/pacman.conf > "$conf" || fail pacman_config_extract_failed
+/usr/bin/pacman-conf --config "$conf" --repo-list > /run/arch-official-upgrade.repos || fail pacman_config_invalid
+[ "$(/usr/bin/pacman-conf --config "$conf" --repo-list | /usr/bin/sort | /usr/bin/paste -sd ' ' -)" = 'core extra' ] || fail unexpected_repositories
+for repo in core extra; do
+  sig=$(/usr/bin/pacman-conf --config "$conf" --repo "$repo" SigLevel) || fail signature_config_missing
+  [ -n "$sig" ] || sig=$(/usr/bin/pacman-conf --config "$conf" SigLevel)
+  [[ "$sig" == *PackageRequired* && "$sig" != *TrustAll* ]] || fail signature_config_missing
+  [ -n "$sig" ] || sig=$(/usr/bin/pacman-conf --config "$conf" SigLevel)
+  [[ "$sig" == *PackageRequired* && "$sig" != *TrustAll* ]] || fail signature_config_missing
+done
+[ "$(/usr/bin/findmnt --target / --noheadings --output FSTYPE)" = btrfs ] || fail root_not_btrfs
+read -r root_fsroot root_type < <(/usr/bin/findmnt -no FSROOT,FSTYPE /)
+/usr/bin/btrfs subvolume show / >/dev/null || fail root_subvolume_invalid
+[ "$(/usr/bin/findmnt --target /var/lib/pacman --noheadings --output FSTYPE)" = btrfs ] || fail pacman_state_not_btrfs
+read -r pacman_fsroot pacman_type < <(/usr/bin/findmnt --target /var/lib/pacman -no FSROOT,FSTYPE)
+[ "$pacman_fsroot" = "$root_fsroot" ] || fail pacman_state_is_nested_mount
+root_source=$(/usr/bin/findmnt --target / --noheadings --output SOURCE)
+root_device=${root_source%%\[*}
+top=/run/arch-official-upgrade-top
+/usr/bin/install -d -m 700 "$top"
+/usr/bin/mount -t btrfs -o subvolid=5 "$root_device" "$top" || fail btrfs_top_level_mount_failed
+trap '/usr/bin/umount "$top" 2>/dev/null || true' EXIT
+snapdir="$top/.arch-official-upgrade"
+[ ! -L "$snapdir" ] || fail snapshot_directory_symlink
+if [ -e "$snapdir" ]; then [ "$(/usr/bin/stat -c '%U:%a' "$snapdir")" = root:700 ] || fail unsafe_snapshot_directory; fi
+/usr/bin/install -d -o root -g root -m 700 "$snapdir"
+stamp=$(/usr/bin/date -u +%Y%m%dT%H%M%SZ)
+snapshot="$snapdir/root-$stamp"
+[ ! -e "$snapshot" ] || fail snapshot_name_collision
+/usr/bin/btrfs subvolume snapshot -r / "$snapshot" || fail snapshot_failed
+/usr/bin/find "$snapdir" -mindepth 1 -maxdepth 1 -type d -regextype posix-extended -regex '.*/root-[0-9]{8}T[0-9]{6}Z' -printf '%f\n' | /usr/bin/sort -r | /usr/bin/tail -n +$((SNAPSHOT_LIMIT + 1)) | while IFS= read -r name; do /usr/bin/btrfs subvolume delete -- "$snapdir/$name" || exit 1; done || fail snapshot_retention_failed
+/usr/bin/umount "$top" || fail btrfs_top_level_unmount_failed
+trap - EXIT
+/usr/bin/pacman --config "$conf" --noconfirm --needed -Syu || fail pacman_failed
+log success
+if [ ! -d "/usr/lib/modules/$(/usr/bin/uname -r)" ]; then notify_user 'Arch 升级完成，需要重启' '当前运行内核对应的模块目录不存在。'; fi
