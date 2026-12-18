@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Guarded, per-user Orca relaunch after an installed package upgrade."""
 
-import json
+
 import os
 import pwd
-import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -12,6 +12,7 @@ from pathlib import Path
 
 PACKAGE = "stably-orca-bin"
 ENABLED_ENV = "ORCA_SAFE_RELAUNCH"
+IDLE_HOOK_ENV = "ORCA_SAFE_RELAUNCH_IDLE_CHECK"
 SERVICE = r"app-stably\x2dorca@autostart.service"
 CHECK_INTERVAL = 60
 MAX_WAIT = 24 * 60 * 60
@@ -45,25 +46,6 @@ def parse_status(output):
     if pid < 0:
         return None
     return values["ActiveState"], pid
-
-
-def parse_agents(output):
-    """True means definitely safe, False means busy, None means unknown."""
-    try:
-        data = json.loads(output)
-        agents = data["result"]["agents"]
-        if data.get("ok") is not True or not isinstance(agents, list):
-            return None
-        for agent in agents:
-            if not isinstance(agent, dict) or agent.get("state") not in {
-                "working", "blocked", "waiting", "done"
-            }:
-                return None
-            if agent["state"] in {"working", "blocked", "waiting"}:
-                return False
-        return True
-    except (ValueError, TypeError, KeyError):
-        return None
 
 
 def desktop_user():
@@ -140,62 +122,65 @@ def active_app(user):
     return parse_status(result.stdout)
 
 
-def app_cli(user):
-    uid, home = user
-    candidates = [
-        Path(home, ".config/orca/linux-orca-cli-shim/orca"),
-        Path(home, ".local/bin/orca"),
-        Path("/usr/bin/orca-ide"),
-        Path("/usr/bin/stably-orca"),
-    ]
-    for candidate in candidates:
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return candidate
-    return None
+def idle_check(user, hook=None):
+    """Run the administrator's complete workload check as the desktop user.
 
-
-def idle_state(user):
-    cli = app_cli(user)
-    if cli is None:
+    Exit 0 means all Orca work is safe to interrupt, 1 means busy, and every
+    other result (including missing/unsafe hook or timeout) means unknown.
+    """
+    hook = hook or os.environ.get(IDLE_HOOK_ENV)
+    if not hook or not os.path.isabs(hook):
         return None
-    env = {
-        "HOME": user[1],
-        "USER": pwd.getpwuid(user[0]).pw_name,
-        "LOGNAME": pwd.getpwuid(user[0]).pw_name,
-        "PATH": "/usr/bin:/bin",
-        "XDG_RUNTIME_DIR": f"/run/user/{user[0]}",
-        "DBUS_SESSION_BUS_ADDRESS": f"unix:path=/run/user/{user[0]}/bus",
-    }
+    try:
+        resolved = Path(hook).resolve(strict=True)
+        metadata = resolved.lstat()
+        parents = [resolved.parent, *resolved.parent.parents]
+        if any(parent.lstat().st_uid != 0 or parent.lstat().st_mode & 0o022 for parent in parents):
+            return None
+    except OSError:
+        return None
+    if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != 0 or metadata.st_mode & 0o022 or not metadata.st_mode & 0o111:
+        return None
+    uid, home = user
+    try:
+        username = pwd.getpwuid(uid).pw_name
+    except KeyError:
+        return None
     try:
         result = subprocess.run(
-            ["/usr/bin/runuser", "-u", env["USER"], "--", str(cli), "agent", "list", "--json"], env=env, stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30, check=False,
+            ["/usr/bin/runuser", "-u", username, "--", str(resolved), "--orca-safe-relaunch-check"],
+            env={"HOME": home, "USER": username, "LOGNAME": username,
+                 "PATH": "/usr/bin:/bin", "XDG_RUNTIME_DIR": f"/run/user/{uid}",
+                 "DBUS_SESSION_BUS_ADDRESS": f"unix:path=/run/user/{uid}/bus"},
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, timeout=30, check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
-    if result.returncode:
-        return None
-    return parse_agents(result.stdout)
+    return True if result.returncode == 0 else False if result.returncode == 1 else None
 
 
 def restart_and_verify(user, old_pid, run=systemctl_user, sleep=time.sleep, clock=time.monotonic):
     """Ask systemd to stop/start gracefully and verify a different running PID."""
-    policy = run(user, "show", SERVICE, "-p", "SendSIGKILL")
-    if policy is None or policy.returncode or policy.stdout.strip() != "SendSIGKILL=no":
-        log("skipped; systemd service may force-kill on stop timeout")
+    policy = run(user, "show", SERVICE, "-p", "SendSIGKILL", "-p", "KillMode")
+    if policy is None or policy.returncode or set(policy.stdout.splitlines()) != {"SendSIGKILL=no", "KillMode=process"}:
+        log("skipped; systemd KillMode or SendSIGKILL policy is unsafe or unknown")
         return False
+    # systemctl can time out after systemd accepted the stop job. Always
+    # observe the unit until it is confirmed inactive before deciding to start.
     stopped = run(user, "stop", SERVICE, timeout=30)
     if stopped is None or stopped.returncode:
-        return False
+        log("stop client failed or timed out; observing unit state")
     deadline = clock() + RESTART_VERIFY_TIMEOUT
     while clock() < deadline:
         current = active_app(user)
         if current == ("inactive", 0):
             break
-        if current is None or current[0] not in {"active", "activating", "deactivating", "inactive"}:
+        if current is not None and current[0] not in {"active", "activating", "deactivating", "inactive"}:
             return False
         sleep(1)
     else:
+        log("stop state unconfirmed after 120 seconds; service may stop later without restarting")
         return False
     started = run(user, "start", SERVICE, timeout=30)
     if started is None or started.returncode:
@@ -232,6 +217,9 @@ def main():
     log(f"pending; Orca PID {old_pid} will be restarted when idle")
     deadline = time.monotonic() + MAX_WAIT
     while time.monotonic() < deadline:
+        if desktop_user() != user:
+            log("skipped; active desktop user changed or became ambiguous")
+            return 0
         current = active_app(user)
         if current is None:
             log("deferred; Orca systemd state became unknown")
@@ -239,10 +227,12 @@ def main():
             log("skipped; original Orca process exited or changed before restart")
             return 0
         else:
-            idle = idle_state(user)
+            idle = idle_check(user)
             if idle is True:
-                # Repeat both checks immediately before requesting the graceful restart.
-                if active_app(user) != initial or idle_state(user) is not True:
+                # Repeat identity and workload checks immediately before stopping.
+                if (desktop_user() != user or active_app(user) != initial
+                        or idle_check(user) is not True or desktop_user() != user
+                        or active_app(user) != initial):
                     log("deferred; Orca state changed during the final safety check")
                 elif restart_and_verify(user, old_pid):
                     log("verified; Orca restarted with a new PID")
@@ -251,9 +241,9 @@ def main():
                     log("failed; graceful restart was not verified, no force-kill attempted")
                     return 0
             elif idle is False:
-                log("deferred; Orca reports active or waiting work")
+                log("deferred; administrator idle-check hook reports active work")
             else:
-                log("deferred; Orca workload state is unknown")
+                log("deferred; administrator idle-check hook is missing, failed, or unknown")
         time.sleep(CHECK_INTERVAL)
     log("expired; did not restart Orca because it never became provably safe")
     return 0
