@@ -1,6 +1,7 @@
 import importlib.util
 import os
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -31,123 +32,134 @@ class DecisionTests(unittest.TestCase):
         source = SCRIPT.read_text()
         self.assertNotIn('"agent", "list"', source)
 
-    def test_restart_stops_then_starts_and_verifies_new_pid(self):
+    def test_restart_queues_one_job_and_verifies_different_pid_after_slow_exit(self):
         calls = []
-        statuses = iter([("inactive", 0), ("active", 42)])
+        statuses = iter([("deactivating", 41), ("inactive", 0), ("activating", 0), ("active", 42)])
+
         def run(user, *args, **kwargs):
-            calls.append(args)
-            return subprocess.CompletedProcess(args, 0, stdout="SendSIGKILL=no\nKillMode=process\n")
+            calls.append((args, kwargs))
+            output = "SendSIGKILL=no\nKillMode=process\nExitType=cgroup\n"
+            return subprocess.CompletedProcess(args, 0, stdout=output)
+
         with mock.patch.object(helper, "active_app", side_effect=lambda _user: next(statuses)):
             self.assertTrue(helper.restart_and_verify((1000, "/home/test"), 41, run=run, sleep=lambda _: None))
-        self.assertEqual([call[0] for call in calls], ["show", "stop", "start"])
+        self.assertEqual([call[0][0] for call in calls], ["show", "restart"])
+        self.assertIn("--no-block", calls[1][0])
 
-    def test_stop_client_timeout_still_waits_for_late_graceful_exit(self):
-        calls = []
-        statuses = iter([("active", 41), ("inactive", 0), ("active", 42)])
-        def run(user, *args, **kwargs):
-            calls.append(args)
-            if args[0] == "stop":
-                return None
-            return subprocess.CompletedProcess(args, 0, stdout="SendSIGKILL=no\nKillMode=process\n")
-        with mock.patch.object(helper, "active_app", side_effect=lambda _user: next(statuses)):
-            self.assertTrue(helper.restart_and_verify((1000, "/home/test"), 41, run=run, sleep=lambda _: None))
-        self.assertEqual([call[0] for call in calls], ["show", "stop", "start"])
+    def test_restart_job_failed_state_is_not_success(self):
+        run = mock.Mock(return_value=subprocess.CompletedProcess([], 0,
+            stdout="SendSIGKILL=no\nKillMode=process\nExitType=main\n"))
+        with mock.patch.object(helper, "active_app", return_value=("failed", 0)):
+            self.assertFalse(helper.restart_and_verify((1000, "/home/test"), 41, run=run, sleep=lambda _: None))
 
-    def test_failed_stop_client_with_late_exit_still_starts(self):
-        calls = []
-        def run(user, *args, **kwargs):
-            calls.append(args[0])
-            return subprocess.CompletedProcess(args, 1 if args[0] == "stop" else 0,
-                                               stdout="SendSIGKILL=no\nKillMode=process\n")
-        with mock.patch.object(helper, "active_app", side_effect=[None, ("inactive", 0), ("active", 42)]):
-            self.assertTrue(helper.restart_and_verify((1000, "/home/test"), 41, run=run, sleep=lambda _: None))
-        self.assertEqual(calls, ["show", "stop", "start"])
+    def test_remaining_processes_and_deactivating_timeout_do_not_claim_success_or_cancel_job(self):
+        run = mock.Mock(return_value=subprocess.CompletedProcess([], 0,
+            stdout="SendSIGKILL=no\nKillMode=process\nExitType=cgroup\n"))
+        with mock.patch.object(helper, "active_app", return_value=("deactivating", 41)):
+            self.assertFalse(helper.restart_and_verify((1000, "/home/test"), 41, run=run,
+                sleep=lambda _: None, clock=iter([0, 0, 121]).__next__))
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(run.call_args.args[1], "restart")
 
-    def test_stop_timeout_without_inactive_confirmation_does_not_start(self):
-        calls = []
-        def run(user, *args, **kwargs):
-            calls.append(args)
-            return subprocess.CompletedProcess(args, 0, stdout="SendSIGKILL=no\nKillMode=process\n") if args[0] == "show" else None
+    def test_same_pid_after_restart_request_is_not_verified(self):
+        run = mock.Mock(return_value=subprocess.CompletedProcess([], 0,
+            stdout="SendSIGKILL=no\nKillMode=process\nExitType=cgroup\n"))
         with mock.patch.object(helper, "active_app", return_value=("active", 41)):
             self.assertFalse(helper.restart_and_verify((1000, "/home/test"), 41, run=run,
-                                                       sleep=lambda _: None, clock=iter([0, 0, 0, 121]).__next__))
-        self.assertEqual([call[0] for call in calls], ["show", "stop"])
+                sleep=lambda _: None, clock=iter([0, 0, 121]).__next__))
+        self.assertEqual(run.call_count, 2)
+
+    def test_unknown_state_and_client_timeout_do_not_claim_success(self):
+        run = mock.Mock(return_value=subprocess.CompletedProcess([], 0,
+            stdout="SendSIGKILL=no\nKillMode=process\nExitType=main\n"))
+        with mock.patch.object(helper, "active_app", return_value=None):
+            self.assertFalse(helper.restart_and_verify((1000, "/home/test"), 41, run=run,
+                sleep=lambda _: None, clock=iter([0, 0, 121]).__next__))
+        timed_out = mock.Mock(return_value=None)
+        self.assertFalse(helper.restart_and_verify((1000, "/home/test"), 41, run=timed_out))
+        self.assertEqual(timed_out.call_count, 1)
 
     def test_restart_refuses_unsafe_kill_policy(self):
-        run = mock.Mock(return_value=subprocess.CompletedProcess([], 0, stdout="SendSIGKILL=no\nKillMode=control-group\n"))
-        self.assertFalse(helper.restart_and_verify((1000, "/home/test"), 41, run=run))
-        self.assertEqual(run.call_count, 1)
-
-    def test_restart_refuses_failed_stop_and_does_not_start(self):
-        calls = []
-        def run(user, *args, **kwargs):
-            calls.append(args)
-            return subprocess.CompletedProcess(args, 0 if args[0] == "show" else 1,
-                                                stdout="SendSIGKILL=no\nKillMode=process\n")
-        with mock.patch.object(helper, "active_app", return_value=("active", 41)):
-            self.assertFalse(helper.restart_and_verify((1000, "/home/test"), 41, run=run, sleep=lambda _: None,
-                                                       clock=iter([0, 0, 121]).__next__))
-        self.assertEqual([call[0] for call in calls], ["show", "stop"])
-
-    def test_restart_rejects_same_pid_and_unknown_status(self):
-        calls = []
-        def run(user, *args, **kwargs):
-            calls.append(args)
-            return subprocess.CompletedProcess(args, 0, stdout="SendSIGKILL=no\nKillMode=process\n")
-        with mock.patch.object(helper, "active_app", side_effect=[("inactive", 0), ("active", 41)]):
-            self.assertFalse(helper.restart_and_verify((1000, "/home/test"), 41, run=run, sleep=lambda _: None))
-        with mock.patch.object(helper, "active_app", return_value=None):
-            self.assertFalse(helper.restart_and_verify((1000, "/home/test"), 41, run=run, sleep=lambda _: None,
-                                                       clock=iter([0, 0, 121]).__next__))
-        self.assertEqual([call[0] for call in calls], ["show", "stop", "start", "show", "stop"])
+        for output in ("SendSIGKILL=yes\nKillMode=process\nExitType=main\n",
+                       "SendSIGKILL=no\nKillMode=control-group\nExitType=main\n", ""):
+            run = mock.Mock(return_value=subprocess.CompletedProcess([], 0, stdout=output))
+            self.assertFalse(helper.restart_and_verify((1000, "/home/test"), 41, run=run))
+            self.assertEqual(run.call_count, 1)
 
     def test_idle_hook_exit_codes_are_fail_closed(self):
-        for returncode, expected in ((0, True), (1, False), (2, None), (127, None)):
-            completed = subprocess.CompletedProcess([], returncode)
-            resolved = mock.Mock()
-            resolved.__str__ = mock.Mock(return_value="/usr/local/libexec/orca-idle")
-            parent = mock.Mock()
-            parent.parents = []
-            resolved.parent = parent
-            resolved.lstat.return_value = mock.Mock(st_uid=0, st_mode=0o100755)
-            parent.lstat.return_value = mock.Mock(st_uid=0, st_mode=0o40755)
-            with self.subTest(returncode=returncode), \
-                 mock.patch.object(helper.Path, "resolve", return_value=resolved), \
-                 mock.patch.object(helper.subprocess, "run", return_value=completed), \
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            hook = base / "idle"
+            hook.write_text("#!/bin/sh\nexit 0\n")
+            hook.chmod(0o755)
+            with mock.patch.object(helper, "trusted_hook_path", return_value=str(hook)), \
                  mock.patch.object(helper.pwd, "getpwuid", return_value=mock.Mock(pw_name="test")):
-                self.assertIs(helper.idle_check((1000, "/home/test"), "/usr/local/libexec/orca-idle"), expected)
+                for returncode, expected in ((0, True), (1, False), (2, None), (127, None)):
+                    completed = subprocess.CompletedProcess([], returncode)
+                    with self.subTest(returncode=returncode), \
+                         mock.patch.object(helper.subprocess, "run", return_value=completed):
+                        self.assertIs(helper.idle_check((1000, "/home/test"), str(hook)), expected)
+    def test_idle_hook_rejects_user_writable_symlink_to_trusted_program(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            user_dir = base / "user"
+            trusted_dir = base / "trusted"
+            user_dir.mkdir()
+            trusted_dir.mkdir()
+            os.chmod(user_dir, 0o777)
+            os.chmod(trusted_dir, 0o755)
+            trusted = trusted_dir / "hook"
+            trusted.write_text("#!/bin/sh\nexit 0\n")
+            trusted.chmod(0o755)
+            link = user_dir / "hook"
+            link.symlink_to(trusted)
+            self.assertIsNone(helper.idle_check((1000, "/home/test"), str(link)))
+
+    def test_idle_hook_rejects_symlink_in_trusted_path_chain(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            target = base / "target"
+            target.mkdir()
+            os.chmod(target, 0o755)
+            hook = target / "hook"
+            hook.write_text("#!/bin/sh\nexit 0\n")
+            hook.chmod(0o755)
+            link = base / "link"
+            link.symlink_to(target, target_is_directory=True)
+            self.assertIsNone(helper.trusted_hook_path(str(link / "hook")))
 
     def test_idle_hook_missing_timeout_and_execution_error(self):
         with mock.patch.dict(os.environ, {}, clear=True):
             self.assertIsNone(helper.idle_check((1000, "/home/test")))
             self.assertIsNone(helper.idle_check((1000, "/home/test"), "relative"))
-        with mock.patch.object(helper.Path, "resolve", side_effect=FileNotFoundError):
-            self.assertIsNone(helper.idle_check((1000, "/home/test"), "/missing"))
-        resolved = mock.Mock()
-        resolved.__str__ = mock.Mock(return_value="/trusted/hook")
-        resolved.lstat.return_value = mock.Mock(st_uid=0, st_mode=0o100755)
-        resolved.parent.parents = []
-        resolved.parent.lstat.return_value = mock.Mock(st_uid=0, st_mode=0o40755)
-        for error in (OSError("failed"), subprocess.TimeoutExpired("hook", 30)):
-            with self.subTest(error=error), \
-                 mock.patch.object(helper.Path, "resolve", return_value=resolved), \
-                 mock.patch.object(helper.pwd, "getpwuid", return_value=mock.Mock(pw_name="test")), \
-                 mock.patch.object(helper.subprocess, "run", side_effect=error):
-                self.assertIsNone(helper.idle_check((1000, "/home/test"), "/trusted/hook"))
+        self.assertIsNone(helper.idle_check((1000, "/home/test"), "/missing"))
+        with tempfile.TemporaryDirectory() as directory:
+            hook = Path(directory) / "hook"
+            hook.write_text("#!/bin/sh\nexit 0\n")
+            hook.chmod(0o755)
+            for error in (OSError("failed"), subprocess.TimeoutExpired("hook", 30)):
+                with self.subTest(error=error), \
+                     mock.patch.object(helper.subprocess, "run", side_effect=error), \
+                     mock.patch.object(helper.pwd, "getpwuid", return_value=mock.Mock(pw_name="test")):
+                    self.assertIsNone(helper.idle_check((1000, "/home/test"), str(hook)))
 
-    def test_idle_hook_rejects_untrusted_file_and_parent(self):
-        resolved = mock.Mock()
-        parent = mock.Mock()
-        parent.parents = []
-        resolved.parent = parent
-        resolved.lstat.return_value = mock.Mock(st_uid=1000, st_mode=0o100755)
-        with mock.patch.object(helper.Path, "resolve", return_value=resolved):
-            self.assertIsNone(helper.idle_check((1000, "/home/test"), "/tmp/orca-idle"))
-        resolved.lstat.return_value = mock.Mock(st_uid=0, st_mode=0o100755)
-        parent.lstat.return_value = mock.Mock(st_uid=1000, st_mode=0o40755)
-        with mock.patch.object(helper.Path, "resolve", return_value=resolved):
-            self.assertIsNone(helper.idle_check((1000, "/home/test"), "/tmp/orca-idle"))
+    def test_idle_hook_rejects_non_root_owned_components(self):
+        with tempfile.TemporaryDirectory() as directory:
+            hook = Path(directory) / "hook"
+            hook.write_text("#!/bin/sh\nexit 0\n")
+            hook.chmod(0o755)
+            real_lstat = Path.lstat
 
+            def untrusted_lstat(path):
+                metadata = real_lstat(path)
+                if path == Path(directory):
+                    values = list(metadata)
+                    values[4] = 1000
+                    return os.stat_result(values)
+                return metadata
+
+            with mock.patch.object(Path, "lstat", untrusted_lstat):
+                self.assertIsNone(helper.trusted_hook_path(str(hook)))
     def test_main_delays_busy_and_unknown_then_restarts_when_idle(self):
         with mock.patch.dict(os.environ, {helper.ENABLED_ENV: "1"}), \
              mock.patch.object(helper.os, "geteuid", return_value=0), \
@@ -216,7 +228,7 @@ class DecisionTests(unittest.TestCase):
             self.assertEqual(helper.main(), 0)
         restart.assert_not_called()
 
-    def test_force_kill_policy_refuses_stop(self):
+    def test_force_kill_policy_refuses_restart(self):
         run = mock.Mock(return_value=subprocess.CompletedProcess([], 0, stdout="SendSIGKILL=yes\n"))
         self.assertFalse(helper.restart_and_verify((1000, "/home/test"), 41, run=run))
         self.assertEqual(run.call_count, 1)

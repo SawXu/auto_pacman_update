@@ -122,6 +122,26 @@ def active_app(user):
     return parse_status(result.stdout)
 
 
+def trusted_hook_path(hook):
+    """Reject symlinks and any path component not controlled by root."""
+    if not os.path.isabs(hook):
+        return None
+    path = Path(hook)
+    current = Path("/")
+    try:
+        for component in path.parts[1:]:
+            current = current / component
+            metadata = current.lstat()
+            if stat.S_ISLNK(metadata.st_mode) or metadata.st_uid != 0 or metadata.st_mode & 0o022:
+                return None
+        metadata = path.lstat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(metadata.st_mode) or not metadata.st_mode & 0o111:
+        return None
+    return str(path)
+
+
 def idle_check(user, hook=None):
     """Run the administrator's complete workload check as the desktop user.
 
@@ -129,17 +149,10 @@ def idle_check(user, hook=None):
     other result (including missing/unsafe hook or timeout) means unknown.
     """
     hook = hook or os.environ.get(IDLE_HOOK_ENV)
-    if not hook or not os.path.isabs(hook):
+    if not hook:
         return None
-    try:
-        resolved = Path(hook).resolve(strict=True)
-        metadata = resolved.lstat()
-        parents = [resolved.parent, *resolved.parent.parents]
-        if any(parent.lstat().st_uid != 0 or parent.lstat().st_mode & 0o022 for parent in parents):
-            return None
-    except OSError:
-        return None
-    if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != 0 or metadata.st_mode & 0o022 or not metadata.st_mode & 0o111:
+    trusted_hook = trusted_hook_path(hook)
+    if trusted_hook is None:
         return None
     uid, home = user
     try:
@@ -148,7 +161,7 @@ def idle_check(user, hook=None):
         return None
     try:
         result = subprocess.run(
-            ["/usr/bin/runuser", "-u", username, "--", str(resolved), "--orca-safe-relaunch-check"],
+            ["/usr/bin/runuser", "-u", username, "--", trusted_hook, "--orca-safe-relaunch-check"],
             env={"HOME": home, "USER": username, "LOGNAME": username,
                  "PATH": "/usr/bin:/bin", "XDG_RUNTIME_DIR": f"/run/user/{uid}",
                  "DBUS_SESSION_BUS_ADDRESS": f"unix:path=/run/user/{uid}/bus"},
@@ -161,40 +174,39 @@ def idle_check(user, hook=None):
 
 
 def restart_and_verify(user, old_pid, run=systemctl_user, sleep=time.sleep, clock=time.monotonic):
-    """Ask systemd to stop/start gracefully and verify a different running PID."""
-    policy = run(user, "show", SERVICE, "-p", "SendSIGKILL", "-p", "KillMode")
-    if policy is None or policy.returncode or set(policy.stdout.splitlines()) != {"SendSIGKILL=no", "KillMode=process"}:
-        log("skipped; systemd KillMode or SendSIGKILL policy is unsafe or unknown")
+    """Queue one graceful systemd restart and verify a different running PID."""
+    policy = run(user, "show", SERVICE, "-p", "SendSIGKILL", "-p", "KillMode", "-p", "ExitType")
+    if policy is None or policy.returncode or set(policy.stdout.splitlines()) not in (
+            {"SendSIGKILL=no", "KillMode=process", "ExitType=main"},
+            {"SendSIGKILL=no", "KillMode=process", "ExitType=cgroup"}):
+        log("skipped; systemd KillMode, SendSIGKILL, or ExitType policy is unsafe or unknown")
         return False
-    # systemctl can time out after systemd accepted the stop job. Always
-    # observe the unit until it is confirmed inactive before deciding to start.
-    stopped = run(user, "stop", SERVICE, timeout=30)
-    if stopped is None or stopped.returncode:
-        log("stop client failed or timed out; observing unit state")
+
+    queued = run(user, "restart", "--no-block", SERVICE, timeout=30)
+    if queued is None or queued.returncode:
+        log("restart job was not confirmed accepted; outcome is unknown")
+        return False
+
+    saw_transition = False
     deadline = clock() + RESTART_VERIFY_TIMEOUT
     while clock() < deadline:
         current = active_app(user)
-        if current == ("inactive", 0):
-            break
+        if current is not None and current[0] in {"deactivating", "inactive", "activating"}:
+            saw_transition = True
+        if current is not None and current[0] == "active" and current[1] > 0:
+            if current[1] != old_pid:
+                return True
+            if not saw_transition:
+                sleep(1)
+                continue
+            return False
+        if current is not None and current[0] == "failed":
+            log("restart job left the service failed")
+            return False
         if current is not None and current[0] not in {"active", "activating", "deactivating", "inactive"}:
             return False
         sleep(1)
-    else:
-        log("stop state unconfirmed after 120 seconds; service may stop later without restarting")
-        return False
-    started = run(user, "start", SERVICE, timeout=30)
-    if started is None or started.returncode:
-        return False
-    deadline = clock() + RESTART_VERIFY_TIMEOUT
-    while clock() < deadline:
-        current = active_app(user)
-        if current is None:
-            return False
-        if current[0] == "active" and current[1] > 0:
-            return current[1] != old_pid
-        if current[0] not in {"activating", "inactive"}:
-            return False
-        sleep(1)
+    log("restart job was accepted but a new active PID was not verified within 120 seconds")
     return False
 
 

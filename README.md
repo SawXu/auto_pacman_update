@@ -18,11 +18,11 @@ AUR 更新器仅在包事务成功、确认 `stably-orca-bin` 确实升级后提
 
 hook 是自动停止服务的必要条件。Orca 当前提供的 `agent list` 明确可能漏掉睡眠中的 agent，且不能判断普通终端命令是否仍在工作，因此本功能不使用空列表或 `done` 状态推断整体空闲。已检查本机安装版本的 CLI 规格，没有发现面向桌面应用的通用“查询所有工作并在忙时拒绝退出”的正常退出 API。安装包界面代码中存在内部 `window.api.app.quit()` 和 `updater.quitAndInstall()` 调用，但没有证据证明它们可供外部调用并完整拒绝忙碌退出，也未调用验证。systemd 的停止会向服务主进程发送 SIGTERM。hook 必须由管理员编写并安装，完整核验该桌面用户所有可能被中断的工作。项目无法验证 hook 的业务完备性，也不保证无风险。
 
-hook 协议是以桌面用户身份、带 `--orca-safe-relaunch-check` 参数运行，标准输入关闭，最多等待 30 秒。退出码 `0` 表示管理员确认可重启，`1` 表示仍忙，其余退出码、超时、执行失败、hook 缺失或状态不明都会延期。hook 路径须为绝对路径；目标文件及其所有父目录必须由 root 拥有且不可被 group/other 写入，文件须可执行。脚本应在不能核实全部工作状态时返回非零且非 `1` 的退出码。避免只检查 Orca agent 列表。
+hook 协议是以桌面用户身份、带 `--orca-safe-relaunch-check` 参数运行，标准输入关闭，最多等待 30 秒。退出码 `0` 表示管理员确认可重启，`1` 表示仍忙，其余退出码、超时、执行失败、hook 缺失或状态不明都会延期。hook 路径须为绝对路径，路径中的每个组件都必须是非符号链接、由 root 拥有且不可被 group/other 写入，目标文件须为可执行普通文件。该规则也拒绝用户可写目录中的符号链接，即使链接目标位于可信目录。脚本应在不能核实全部工作状态时返回非零且非 `1` 的退出码。避免只检查 Orca agent 列表。
 
 向导把启用状态和 hook 路径写入 root 所有的 `/etc/aur-whitelist-updater.env`，更新服务需通过 `EnvironmentFile` 读取。可用 `systemctl cat aur-whitelist-updater.service` 及 `systemctl is-enabled aur-whitelist-updater.timer` 只读核验。重新运行向导时会再次询问 hook 路径。
 
-只有唯一活动的本地图形桌面用户和该用户下正在运行的 Orca 服务可被操作。忙碌期间及停止前都会重新确认桌面用户仍与最初相同；用户切换或状态不明时取消。等待最长 24 小时。服务必须同时配置 `KillMode=process` 和 `SendSIGKILL=no`，否则拒绝停止，以免 systemd 向整个控制组发送终止信号或超时强杀。停止命令客户端失败或超时后会继续观察服务状态，只有确认服务 inactive 才会启动；最多观察 120 秒，未确认则不启动。若服务在观察期限之后才停止，它可能保持停止状态，需要人工检查。`KillMode=process` 不保证应用自身不会终止其子进程，且采用 `ExitType=cgroup` 的服务可能因残留进程无法进入 inactive。启动后还会核验服务 active 且 PID 已变化。检查与停止之间仍有竞态窗口，hook 应尽量快速复核。
+只有唯一活动的本地图形桌面用户和该用户下正在运行的 Orca 服务可被操作。忙碌期间及重启任务提交前都会重新确认桌面用户仍与最初相同；用户切换或状态不明时不提交任务。等待最长 24 小时。服务必须同时配置 `KillMode=process`、`SendSIGKILL=no`，并可核实 `ExitType=main` 或 `ExitType=cgroup`，否则不提交重启任务。空闲确认后只向用户 systemd 提交一个 `restart --no-block` job，systemd 负责在原进程正常退出后启动服务。检查器最多观察 120 秒，必须确认服务 active 且 MainPID 与原 PID 不同才报告成功。命令客户端超时、任务失败、残留进程、状态未知或观察超时均不报告成功；观察超时不会撤销已提交任务，任务之后仍可能完成。`KillMode=process` 不保证应用自身不会终止其子进程，采用 `ExitType=cgroup` 时残留进程可能阻止重启完成。检查与重启之间仍有竞态窗口，hook 应尽量快速复核。管理员 hook 是必要门槛，但项目无法验证其业务完备性，也不保证无风险。
 
 本机当前没有经核实的完整空闲检查 hook，现有 Orca 用户服务也配置为 `KillMode=control-group`、`SendSIGKILL=yes`。因此功能保持不可安全启用；不要仅修改开关来绕过检查。未来管理员可先安装并模拟 hook，再按需为该用户服务配置 drop-in `[Service]` 下的 `KillMode=process` 和 `SendSIGKILL=no`，重载用户 systemd 后只读核实生效配置。服务名为 `app-stably\x2dorca@autostart.service`。
 
