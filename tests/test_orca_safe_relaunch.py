@@ -75,9 +75,13 @@ class DecisionTests(unittest.TestCase):
         with mock.patch.object(helper, "active_app", return_value=None):
             self.assertFalse(helper.restart_and_verify((1000, "/home/test"), 41, run=run,
                 sleep=lambda _: None, clock=iter([0, 0, 121]).__next__))
-        timed_out = mock.Mock(return_value=None)
+        timed_out = mock.Mock(side_effect=[
+            subprocess.CompletedProcess([], 0,
+                stdout="SendSIGKILL=no\nKillMode=process\nExitType=main\n"),
+            None,
+        ])
         self.assertFalse(helper.restart_and_verify((1000, "/home/test"), 41, run=timed_out))
-        self.assertEqual(timed_out.call_count, 1)
+        self.assertEqual([call.args[1] for call in timed_out.call_args_list], ["show", "restart"])
 
     def test_restart_refuses_unsafe_kill_policy(self):
         for output in ("SendSIGKILL=yes\nKillMode=process\nExitType=main\n",
@@ -88,8 +92,7 @@ class DecisionTests(unittest.TestCase):
 
     def test_idle_hook_exit_codes_are_fail_closed(self):
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory)
-            hook = base / "idle"
+            hook = Path(directory) / "idle"
             hook.write_text("#!/bin/sh\nexit 0\n")
             hook.chmod(0o755)
             with mock.patch.object(helper, "trusted_hook_path", return_value=str(hook)), \
@@ -99,6 +102,7 @@ class DecisionTests(unittest.TestCase):
                     with self.subTest(returncode=returncode), \
                          mock.patch.object(helper.subprocess, "run", return_value=completed):
                         self.assertIs(helper.idle_check((1000, "/home/test"), str(hook)), expected)
+
     def test_idle_hook_rejects_user_writable_symlink_to_trusted_program(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
@@ -106,21 +110,30 @@ class DecisionTests(unittest.TestCase):
             trusted_dir = base / "trusted"
             user_dir.mkdir()
             trusted_dir.mkdir()
-            os.chmod(user_dir, 0o777)
-            os.chmod(trusted_dir, 0o755)
             trusted = trusted_dir / "hook"
             trusted.write_text("#!/bin/sh\nexit 0\n")
             trusted.chmod(0o755)
             link = user_dir / "hook"
             link.symlink_to(trusted)
-            self.assertIsNone(helper.idle_check((1000, "/home/test"), str(link)))
+            real_lstat = Path.lstat
+
+            def lstat_with_trusted_prefix(path):
+                if path == link:
+                    return real_lstat(path)
+                if path == user_dir:
+                    return mock.Mock(st_uid=0, st_mode=0o40777)
+                if path == trusted:
+                    return mock.Mock(st_uid=0, st_mode=0o100755)
+                return mock.Mock(st_uid=0, st_mode=0o40755)
+
+            with mock.patch.object(Path, "lstat", lstat_with_trusted_prefix):
+                self.assertIsNone(helper.trusted_hook_path(str(link)))
 
     def test_idle_hook_rejects_symlink_in_trusted_path_chain(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
             target = base / "target"
             target.mkdir()
-            os.chmod(target, 0o755)
             hook = target / "hook"
             hook.write_text("#!/bin/sh\nexit 0\n")
             hook.chmod(0o755)
@@ -133,33 +146,33 @@ class DecisionTests(unittest.TestCase):
             self.assertIsNone(helper.idle_check((1000, "/home/test")))
             self.assertIsNone(helper.idle_check((1000, "/home/test"), "relative"))
         self.assertIsNone(helper.idle_check((1000, "/home/test"), "/missing"))
-        with tempfile.TemporaryDirectory() as directory:
-            hook = Path(directory) / "hook"
-            hook.write_text("#!/bin/sh\nexit 0\n")
-            hook.chmod(0o755)
-            for error in (OSError("failed"), subprocess.TimeoutExpired("hook", 30)):
-                with self.subTest(error=error), \
-                     mock.patch.object(helper.subprocess, "run", side_effect=error), \
-                     mock.patch.object(helper.pwd, "getpwuid", return_value=mock.Mock(pw_name="test")):
-                    self.assertIsNone(helper.idle_check((1000, "/home/test"), str(hook)))
+        trusted_hook = "/trusted/orca-idle"
+        for error in (OSError("failed"), subprocess.TimeoutExpired("hook", 30)):
+            with self.subTest(error=error), \
+                 mock.patch.object(helper, "trusted_hook_path", return_value=trusted_hook), \
+                 mock.patch.object(helper.pwd, "getpwuid", return_value=mock.Mock(pw_name="test")), \
+                 mock.patch.object(helper.subprocess, "run", side_effect=error) as execute:
+                self.assertIsNone(helper.idle_check((1000, "/home/test"), "/tmp/configured-hook"))
+                execute.assert_called_once()
+                self.assertEqual(execute.call_args.args[0][4], trusted_hook)
 
     def test_idle_hook_rejects_non_root_owned_components(self):
         with tempfile.TemporaryDirectory() as directory:
             hook = Path(directory) / "hook"
             hook.write_text("#!/bin/sh\nexit 0\n")
             hook.chmod(0o755)
-            real_lstat = Path.lstat
+            untrusted_component = Path(directory)
 
-            def untrusted_lstat(path):
-                metadata = real_lstat(path)
-                if path == Path(directory):
-                    values = list(metadata)
-                    values[4] = 1000
-                    return os.stat_result(values)
-                return metadata
+            def lstat_with_trusted_prefix(path):
+                if path == untrusted_component:
+                    return mock.Mock(st_uid=1000, st_mode=0o40755)
+                if path == hook:
+                    return mock.Mock(st_uid=0, st_mode=0o100755)
+                return mock.Mock(st_uid=0, st_mode=0o40755)
 
-            with mock.patch.object(Path, "lstat", untrusted_lstat):
+            with mock.patch.object(Path, "lstat", lstat_with_trusted_prefix):
                 self.assertIsNone(helper.trusted_hook_path(str(hook)))
+
     def test_main_delays_busy_and_unknown_then_restarts_when_idle(self):
         with mock.patch.dict(os.environ, {helper.ENABLED_ENV: "1"}), \
              mock.patch.object(helper.os, "geteuid", return_value=0), \
