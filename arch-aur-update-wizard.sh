@@ -51,6 +51,34 @@ def log(text):
     print(text, flush=True)  # systemd captures stdout/stderr in the persistent journal
 
 
+def safe_relaunch_enabled():
+    return os.environ.get("ORCA_SAFE_RELAUNCH") == "1"
+
+
+def relaunch_orca_after_upgrade():
+    if not safe_relaunch_enabled():
+        log("ORCA relaunch disabled")
+        return
+    helper = "/usr/local/libexec/aur-whitelist-orca-relaunch.py"
+    if not os.path.isfile(helper):
+        log(f"ORCA relaunch helper unavailable: {helper}")
+        return
+    try:
+        result = subprocess.run(["/usr/bin/systemd-run", "--no-block", "--collect",
+                                 "--unit=aur-whitelist-orca-relaunch",
+                                 "--property=Type=oneshot", "--property=TimeoutStartSec=25h",
+                                 "--setenv=ORCA_SAFE_RELAUNCH=1",
+                                 "/usr/bin/python", "-I", helper], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, timeout=30)
+        for line in result.stdout.splitlines():
+            log(line)
+        if result.returncode:
+            log(f"ORCA relaunch helper exited {result.returncode}; update remains successful")
+    except Exception as exc:
+        log(f"ORCA relaunch helper failed safely: {exc}; update remains successful")
+
+
 def checked_root_dir(path):
     info = os.stat(path, follow_symlinks=False)
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
@@ -216,6 +244,7 @@ def run():
         return 1
 
     bases = sorted(set(PACKAGES.values()))
+    orca_upgraded = False
     for base in bases:
         work = None
         safe_files = []
@@ -323,6 +352,8 @@ def run():
             trans.commit()
             write_cache(base, fingerprint)
             log(f"UPDATED {base}: " + ", ".join(update_names))
+            if "stably-orca-bin" in update_names:
+                orca_upgraded = True
         except Exception as exc:
             log(f"SKIP {base}: {exc}")
         finally:
@@ -336,6 +367,8 @@ def run():
             remove_artifacts(safe_files)
             if work:
                 shutil.rmtree(work, ignore_errors=True)
+    if orca_upgraded:
+        relaunch_orca_after_upgrade()
     return 0
 
 
@@ -347,6 +380,7 @@ if __name__ == "__main__":
         sys.exit(1)
 PYTHON
 
+  cp -- "$(dirname -- "${BASH_SOURCE[0]}")/orca-safe-relaunch.py" "$tmp/orca-safe-relaunch.py"
   cat >"$tmp/aur-whitelist-updater.service" <<EOF
 [Unit]
 Description=Update installed AUR whitelist packages
@@ -355,6 +389,7 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
+EnvironmentFile=-/etc/aur-whitelist-updater.env
 ExecStart=/usr/bin/python -I $HELPER
 UMask=0077
 PrivateTmp=yes
@@ -396,9 +431,20 @@ CONFIG
     'makepkg 在专用非特权账户、/var/tmp 工作区无输入构建；不自动安装任何依赖，缺依赖/交互失败即跳过。AUR PKGBUILD 任意代码风险要求你明确同意并信任全部白名单包维护者。' \
     'systemd 保留 ProtectHome=yes；日志及跳过提醒写入 journal，可用 journalctl -u aur-whitelist-updater.service 查看。上游隐含许可条款无法自动识别。'
   if ! confirm '写入服务并启用每日 timer？'; then return 0; fi
+  if ! confirm '升级 stably-orca-bin 后，桌面用户确认空闲时安全重启 Orca？默认关闭，可在 /etc/aur-whitelist-updater.env 中启用。'; then
+    printf 'Orca 安全重启保持关闭。\n'
+  else
+    printf 'ORCA_SAFE_RELAUNCH=1\n' >"$tmp/aur-whitelist-updater.env"
+  fi
   sudo install -d -o root -g root -m 0755 /usr/local/libexec "$STATE_DIR"
   sudo install -d -o root -g root -m 0700 "$CACHE_DIR"
   sudo install -o root -g root -m 0755 "$tmp/updater.py" "$HELPER"
+  sudo install -o root -g root -m 0755 "$tmp/orca-safe-relaunch.py" /usr/local/libexec/aur-whitelist-orca-relaunch.py
+  if [[ -f "$tmp/aur-whitelist-updater.env" ]]; then
+    sudo install -o root -g root -m 0600 "$tmp/aur-whitelist-updater.env" /etc/aur-whitelist-updater.env
+  else
+    sudo rm -f /etc/aur-whitelist-updater.env
+  fi
   sudo install -o root -g root -m 0644 "$tmp/aur-whitelist-updater.service" "$UNIT_DIR/$SERVICE"
   sudo install -o root -g root -m 0644 "$tmp/aur-whitelist-updater.timer" "$UNIT_DIR/$TIMER"
   if ! getent passwd "$BUILDER" >/dev/null; then sudo useradd --system --create-home --home-dir "$STATE_DIR/home" --shell /usr/bin/nologin "$BUILDER"; fi
