@@ -64,11 +64,15 @@ def relaunch_orca_after_upgrade():
         log(f"ORCA relaunch helper unavailable: {helper}")
         return
     try:
-        result = subprocess.run(["/usr/bin/systemd-run", "--no-block", "--collect",
+        launch = ["/usr/bin/systemd-run", "--no-block", "--collect",
                                  "--unit=aur-whitelist-orca-relaunch",
                                  "--property=Type=oneshot", "--property=TimeoutStartSec=25h",
                                  "--setenv=ORCA_SAFE_RELAUNCH=1",
-                                 "/usr/bin/python", "-I", helper], stdin=subprocess.DEVNULL,
+                                 "/usr/bin/python", "-I", helper]
+        idle_hook = os.environ.get("ORCA_SAFE_RELAUNCH_IDLE_CHECK", "")
+        if idle_hook:
+            launch.insert(launch.index("/usr/bin/python"), f"--setenv=ORCA_SAFE_RELAUNCH_IDLE_CHECK={idle_hook}")
+        result = subprocess.run(launch, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 text=True, timeout=30)
         for line in result.stdout.splitlines():
@@ -431,10 +435,15 @@ CONFIG
     'makepkg 在专用非特权账户、/var/tmp 工作区无输入构建；不自动安装任何依赖，缺依赖/交互失败即跳过。AUR PKGBUILD 任意代码风险要求你明确同意并信任全部白名单包维护者。' \
     'systemd 保留 ProtectHome=yes；日志及跳过提醒写入 journal，可用 journalctl -u aur-whitelist-updater.service 查看。上游隐含许可条款无法自动识别。'
   if ! confirm '写入服务并启用每日 timer？'; then return 0; fi
-  if ! confirm '升级 stably-orca-bin 后，桌面用户确认空闲时安全重启 Orca？默认关闭，可在 /etc/aur-whitelist-updater.env 中启用。'; then
+  if ! confirm '升级 stably-orca-bin 后按管理员空闲检查 hook 正常重启 Orca？默认关闭，须提供完整 hook。'; then
     printf 'Orca 安全重启保持关闭。\n'
   else
-    printf 'ORCA_SAFE_RELAUNCH=1\n' >"$tmp/aur-whitelist-updater.env"
+    read -r -p '管理员完整空闲检查 hook 的绝对路径（无 hook 将永远延期）: ' idle_hook
+    if [[ $idle_hook =~ ^/[A-Za-z0-9_./+-]+$ ]]; then
+      printf 'ORCA_SAFE_RELAUNCH=1\nORCA_SAFE_RELAUNCH_IDLE_CHECK=%s\n' "$idle_hook" >"$tmp/aur-whitelist-updater.env"
+    else
+      printf 'hook 路径无效，Orca 自动重启保持关闭。\n'
+    fi
   fi
   sudo install -d -o root -g root -m 0755 /usr/local/libexec "$STATE_DIR"
   sudo install -d -o root -g root -m 0700 "$CACHE_DIR"
