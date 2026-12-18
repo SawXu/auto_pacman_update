@@ -139,7 +139,24 @@ class DecisionTests(unittest.TestCase):
             hook.chmod(0o755)
             link = base / "link"
             link.symlink_to(target, target_is_directory=True)
-            self.assertIsNone(helper.trusted_hook_path(str(link / "hook")))
+            linked_hook = link / "hook"
+            real_lstat = Path.lstat
+            link_lstat_calls = []
+
+            def lstat_with_trusted_prefix(path):
+                if path == linked_hook:
+                    return mock.Mock(st_uid=0, st_mode=0o100755)
+                if path == link:
+                    link_lstat_calls.append(path)
+                    metadata = real_lstat(path)
+                    return mock.Mock(st_uid=0, st_mode=metadata.st_mode & ~0o022)
+                if path == hook:
+                    return mock.Mock(st_uid=0, st_mode=0o100755)
+                return mock.Mock(st_uid=0, st_mode=0o40755)
+
+            with mock.patch.object(Path, "lstat", lstat_with_trusted_prefix):
+                self.assertIsNone(helper.trusted_hook_path(str(linked_hook)))
+            self.assertEqual(link_lstat_calls, [link])
 
     def test_idle_hook_missing_timeout_and_execution_error(self):
         with mock.patch.dict(os.environ, {}, clear=True):
