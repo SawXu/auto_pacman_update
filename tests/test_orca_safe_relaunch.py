@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import os
 import subprocess
 import tempfile
@@ -32,6 +33,74 @@ class DecisionTests(unittest.TestCase):
         source = SCRIPT.read_text()
         self.assertNotIn('"agent", "list"', source)
 
+    def test_is_orca_main_cmdline_distinguishes_main_from_helpers_and_daemons(self):
+        self.assertTrue(helper.is_orca_main_cmdline(b"/opt/stably-orca/orca-ide --disable-features=Vulkan\0"))
+        self.assertTrue(helper.is_orca_main_cmdline(b"/opt/stably-orca/orca-ide\0--disable-features=Vulkan\0"))
+        for cmdline in (
+            b"",
+            b"/usr/bin/bash\0",
+            b"/opt/stably-orca/orca-ide --type=renderer --app-path=/opt/stably-orca/resources/app.asar\0",
+            b"/opt/stably-orca/orca-ide --type=zygote\0",
+            b"/opt/stably-orca/orca-ide\0--max-semi-space-size=4\0/opt/stably-orca/resources/app.asar.unpacked/out/main/daemon-entry.js\0",
+            b"/opt/stably-orca/orca-ide\0--max-semi-space-size=4\0/opt/stably-orca/resources/app.asar.unpacked/out/main/session-scanner-service-entry.js\0",
+            b"/opt/stably-orca/orca-ide\0--serve\0",
+        ):
+            with self.subTest(cmdline=cmdline):
+                self.assertFalse(helper.is_orca_main_cmdline(cmdline))
+
+    def test_verify_orca_main_pid_accepts_deleted_before_restart_and_requires_fresh_after(self):
+        with tempfile.TemporaryDirectory() as proc_root:
+            pid_dir = Path(proc_root) / "4242"
+            pid_dir.mkdir()
+            uid = pid_dir.stat().st_uid
+            (pid_dir / "cmdline").write_bytes(b"/opt/stably-orca/orca-ide --disable-features=Vulkan\0")
+            stat_fields = ["S"] + ["0"] * 18 + ["8411949"] + ["0"] * 10
+            (pid_dir / "stat").write_text(f"4242 (orca-ide) {' '.join(stat_fields)}\n")
+            with mock.patch.object(helper.os, "readlink", return_value="/opt/stably-orca/orca-ide (deleted)"):
+                self.assertEqual(helper.verify_orca_main_pid(uid, 4242, proc_root=proc_root), "8411949")
+                self.assertIsNone(
+                    helper.verify_orca_main_pid(uid, 4242, proc_root=proc_root, require_fresh_exe=True)
+                )
+            with mock.patch.object(helper.os, "readlink", return_value="/opt/stably-orca/orca-ide"):
+                self.assertEqual(
+                    helper.verify_orca_main_pid(uid, 4242, proc_root=proc_root, require_fresh_exe=True),
+                    "8411949",
+                )
+            self.assertIsNone(helper.verify_orca_main_pid(uid + 1, 4242, proc_root=proc_root))
+
+    def test_detect_running_orca_falls_back_to_cli_and_proc_when_autostart_inactive(self):
+        user = (1000, "/home/test")
+        with mock.patch.object(helper, "active_app", return_value=("inactive", 0)), \
+             mock.patch.object(helper, "orca_status_pid", return_value=777), \
+             mock.patch.object(helper, "verify_orca_main_pid", return_value="999"):
+            self.assertEqual(helper.detect_running_orca(user), ("process", 777, "999"))
+
+        with mock.patch.object(helper, "active_app", return_value=("inactive", 0)), \
+             mock.patch.object(helper, "orca_status_pid", return_value=None), \
+             mock.patch.object(helper, "scan_orca_main_pids", return_value=[(888, "1234")]):
+            self.assertEqual(helper.detect_running_orca(user), ("process", 888, "1234"))
+
+        # Ambiguous multiple main processes are skipped safely.
+        with mock.patch.object(helper, "active_app", return_value=("inactive", 0)), \
+             mock.patch.object(helper, "orca_status_pid", return_value=None), \
+             mock.patch.object(helper, "scan_orca_main_pids", return_value=[(888, "1"), (889, "2")]):
+            self.assertIsNone(helper.detect_running_orca(user))
+
+    def test_orca_status_pid_parses_valid_json_and_rejects_bad_output(self):
+        user = (1000, "/home/test")
+        good = json.dumps({"ok": True, "result": {"app": {"running": True, "pid": 12345}}})
+        with mock.patch.object(helper.os.path, "isfile", return_value=True), \
+             mock.patch.object(helper, "_user_env", return_value=("test", {})), \
+             mock.patch.object(helper.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=good)):
+            self.assertEqual(helper.orca_status_pid(user), 12345)
+
+        for payload in ("not json", json.dumps({"ok": False}), json.dumps({"ok": True, "result": {"app": {"running": False, "pid": 12}}})):
+            with self.subTest(payload=payload), \
+                 mock.patch.object(helper.os.path, "isfile", return_value=True), \
+                 mock.patch.object(helper, "_user_env", return_value=("test", {})), \
+                 mock.patch.object(helper.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=payload)):
+                self.assertIsNone(helper.orca_status_pid(user))
+
     def test_restart_queues_one_job_and_verifies_different_pid_after_slow_exit(self):
         calls = []
         statuses = iter([("deactivating", 41), ("inactive", 0), ("activating", 0), ("active", 42)])
@@ -41,7 +110,8 @@ class DecisionTests(unittest.TestCase):
             output = "SendSIGKILL=no\nKillMode=process\nExitType=cgroup\n"
             return subprocess.CompletedProcess(args, 0, stdout=output)
 
-        with mock.patch.object(helper, "active_app", side_effect=lambda _user: next(statuses)):
+        with mock.patch.object(helper, "active_app", side_effect=lambda _user: next(statuses)), \
+             mock.patch.object(helper, "_detect_process_orca", return_value=None):
             self.assertTrue(helper.restart_and_verify((1000, "/home/test"), 41, run=run, sleep=lambda _: None))
         self.assertEqual([call[0][0] for call in calls], ["show", "restart"])
         self.assertIn("--no-block", calls[1][0])
@@ -89,6 +159,58 @@ class DecisionTests(unittest.TestCase):
             run = mock.Mock(return_value=subprocess.CompletedProcess([], 0, stdout=output))
             self.assertFalse(helper.restart_and_verify((1000, "/home/test"), 41, run=run))
             self.assertEqual(run.call_count, 1)
+
+    def test_restart_process_mode_sends_sigterm_waits_exit_launches_and_verifies_new_pid(self):
+        verify_states = iter(["100", "100", None])
+        detect_states = iter([None, ("service", 99, "200")])
+        send_term = mock.Mock(return_value=True)
+        launch = mock.Mock(return_value=True)
+        result = helper.restart_process_and_verify(
+            (1000, "/home/test"), 41, "100",
+            verify_pid=lambda _uid, _pid: next(verify_states),
+            send_term=send_term,
+            launch=launch,
+            detect_new=lambda _user: next(detect_states),
+            sleep=lambda _: None,
+        )
+        self.assertTrue(result)
+        send_term.assert_called_once_with((1000, "/home/test"), 41)
+        launch.assert_called_once_with((1000, "/home/test"))
+
+    def test_restart_process_mode_does_not_launch_if_process_does_not_exit_after_sigterm(self):
+        send_term = mock.Mock(return_value=True)
+        launch = mock.Mock(return_value=True)
+        result = helper.restart_process_and_verify(
+            (1000, "/home/test"), 41, "100",
+            verify_pid=lambda _uid, _pid: "100",
+            send_term=send_term,
+            launch=launch,
+            detect_new=lambda _user: None,
+            sleep=lambda _: None,
+            clock=iter([0, 0, 46]).__next__,
+        )
+        self.assertFalse(result)
+        send_term.assert_called_once()
+        launch.assert_not_called()
+
+    def test_restart_process_mode_refuses_if_starttime_changed_before_signal(self):
+        send_term = mock.Mock(return_value=True)
+        launch = mock.Mock(return_value=True)
+        result = helper.restart_process_and_verify(
+            (1000, "/home/test"), 41, "100",
+            verify_pid=lambda _uid, _pid: "999",
+            send_term=send_term,
+            launch=launch,
+        )
+        self.assertFalse(result)
+        send_term.assert_not_called()
+        launch.assert_not_called()
+
+    def test_script_never_sends_sigkill(self):
+        source = SCRIPT.read_text()
+        self.assertNotIn("SIGKILL", source.replace("SendSIGKILL", ""))
+        self.assertNotIn("-KILL", source)
+        self.assertNotIn("-9", source)
 
     def test_idle_hook_exit_codes_are_fail_closed(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -190,11 +312,24 @@ class DecisionTests(unittest.TestCase):
             with mock.patch.object(Path, "lstat", lstat_with_trusted_prefix):
                 self.assertIsNone(helper.trusted_hook_path(str(hook)))
 
-    def test_main_delays_busy_and_unknown_then_restarts_when_idle(self):
-        with mock.patch.dict(os.environ, {helper.ENABLED_ENV: "1"}), \
+    def test_main_restarts_directly_without_idle_hook_when_enabled(self):
+        for target in (("service", 41, "100"), ("process", 41, "100")):
+            with self.subTest(mode=target[0]), \
+                 mock.patch.dict(os.environ, {helper.ENABLED_ENV: "1"}, clear=True), \
+                 mock.patch.object(helper.os, "geteuid", return_value=0), \
+                 mock.patch.object(helper, "desktop_user", return_value=(1000, "/home/test")), \
+                 mock.patch.object(helper, "detect_running_orca", return_value=target), \
+                 mock.patch.object(helper, "_execute_restart", return_value=True) as execute, \
+                 mock.patch.object(helper, "idle_check") as idle:
+                self.assertEqual(helper.main(), 0)
+            execute.assert_called_once_with((1000, "/home/test"), target)
+            idle.assert_not_called()
+
+    def test_main_delays_busy_and_unknown_then_restarts_when_optional_hook_allows(self):
+        with mock.patch.dict(os.environ, {helper.ENABLED_ENV: "1", helper.IDLE_HOOK_ENV: "/trusted/hook"}, clear=True), \
              mock.patch.object(helper.os, "geteuid", return_value=0), \
              mock.patch.object(helper, "desktop_user", return_value=(1000, "/home/test")), \
-             mock.patch.object(helper, "active_app", return_value=("active", 41)), \
+             mock.patch.object(helper, "detect_running_orca", return_value=("service", 41, "100")), \
              mock.patch.object(helper, "idle_check", side_effect=[False, None, True, True]), \
              mock.patch.object(helper, "restart_and_verify", return_value=True) as restart, \
              mock.patch.object(helper.time, "sleep") as sleep:
@@ -202,26 +337,27 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual(sleep.call_count, 2)
         restart.assert_called_once()
 
-    def test_busy_terminal_and_unknown_sleeping_session_defer(self):
+    def test_busy_terminal_and_unknown_sleeping_session_defer_when_hook_configured(self):
         for state in (False, None):
-            with self.subTest(state=state), mock.patch.dict(os.environ, {helper.ENABLED_ENV: "1"}), \
+            with self.subTest(state=state), \
+                 mock.patch.dict(os.environ, {helper.ENABLED_ENV: "1", helper.IDLE_HOOK_ENV: "/trusted/hook"}, clear=True), \
                  mock.patch.object(helper.os, "geteuid", return_value=0), \
                  mock.patch.object(helper, "desktop_user", return_value=(1000, "/home/test")), \
-                 mock.patch.object(helper, "active_app", return_value=("active", 41)), \
+                 mock.patch.object(helper, "detect_running_orca", return_value=("service", 41, "100")), \
                  mock.patch.object(helper, "idle_check", return_value=state), \
-                 mock.patch.object(helper, "restart_and_verify") as restart, \
+                 mock.patch.object(helper, "_execute_restart") as restart, \
                  mock.patch.object(helper.time, "monotonic", side_effect=[0, 0, helper.MAX_WAIT]), \
                  mock.patch.object(helper.time, "sleep"):
                 self.assertEqual(helper.main(), 0)
                 restart.assert_not_called()
 
     def test_final_desktop_change_prevents_restart(self):
-        with mock.patch.dict(os.environ, {helper.ENABLED_ENV: "1"}), \
+        with mock.patch.dict(os.environ, {helper.ENABLED_ENV: "1", helper.IDLE_HOOK_ENV: "/trusted/hook"}, clear=True), \
              mock.patch.object(helper.os, "geteuid", return_value=0), \
              mock.patch.object(helper, "desktop_user", side_effect=[(1000, "/home/test"), (1000, "/home/test"), None]), \
-             mock.patch.object(helper, "active_app", return_value=("active", 41)), \
+             mock.patch.object(helper, "detect_running_orca", return_value=("service", 41, "100")), \
              mock.patch.object(helper, "idle_check", return_value=True), \
-             mock.patch.object(helper, "restart_and_verify") as restart, \
+             mock.patch.object(helper, "_execute_restart") as restart, \
              mock.patch.object(helper.time, "monotonic", side_effect=[0, 0, helper.MAX_WAIT]), \
              mock.patch.object(helper.time, "sleep"):
             self.assertEqual(helper.main(), 0)
@@ -229,32 +365,32 @@ class DecisionTests(unittest.TestCase):
 
     def test_desktop_change_during_final_hook_prevents_restart(self):
         user = (1000, "/home/test")
-        with mock.patch.dict(os.environ, {helper.ENABLED_ENV: "1"}), \
+        with mock.patch.dict(os.environ, {helper.ENABLED_ENV: "1", helper.IDLE_HOOK_ENV: "/trusted/hook"}, clear=True), \
              mock.patch.object(helper.os, "geteuid", return_value=0), \
              mock.patch.object(helper, "desktop_user", side_effect=[user, user, user, None]), \
-             mock.patch.object(helper, "active_app", return_value=("active", 41)), \
+             mock.patch.object(helper, "detect_running_orca", return_value=("service", 41, "100")), \
              mock.patch.object(helper, "idle_check", return_value=True), \
-             mock.patch.object(helper, "restart_and_verify") as restart, \
+             mock.patch.object(helper, "_execute_restart") as restart, \
              mock.patch.object(helper.time, "monotonic", side_effect=[0, 0, helper.MAX_WAIT]), \
              mock.patch.object(helper.time, "sleep"):
             self.assertEqual(helper.main(), 0)
         restart.assert_not_called()
 
     def test_main_cancels_if_desktop_user_changes(self):
-        with mock.patch.dict(os.environ, {helper.ENABLED_ENV: "1"}), \
+        with mock.patch.dict(os.environ, {helper.ENABLED_ENV: "1"}, clear=True), \
              mock.patch.object(helper.os, "geteuid", return_value=0), \
              mock.patch.object(helper, "desktop_user", side_effect=[(1000, "/home/test"), (1001, "/home/other")]), \
-             mock.patch.object(helper, "active_app", return_value=("active", 41)), \
-             mock.patch.object(helper, "restart_and_verify") as restart:
+             mock.patch.object(helper, "detect_running_orca", return_value=("service", 41, "100")), \
+             mock.patch.object(helper, "_execute_restart") as restart:
             self.assertEqual(helper.main(), 0)
         restart.assert_not_called()
 
     def test_main_skips_if_original_process_changed(self):
-        with mock.patch.dict(os.environ, {helper.ENABLED_ENV: "1"}), \
+        with mock.patch.dict(os.environ, {helper.ENABLED_ENV: "1"}, clear=True), \
              mock.patch.object(helper.os, "geteuid", return_value=0), \
              mock.patch.object(helper, "desktop_user", return_value=(1000, "/home/test")), \
-             mock.patch.object(helper, "active_app", side_effect=[("active", 41), ("active", 42)]), \
-             mock.patch.object(helper, "restart_and_verify") as restart:
+             mock.patch.object(helper, "detect_running_orca", side_effect=[("service", 41, "100"), ("service", 42, "101")]), \
+             mock.patch.object(helper, "_execute_restart") as restart:
             self.assertEqual(helper.main(), 0)
         restart.assert_not_called()
 

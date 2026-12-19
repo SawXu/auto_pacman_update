@@ -435,12 +435,16 @@ CONFIG
     'makepkg 在专用非特权账户、/var/tmp 工作区无输入构建；不自动安装任何依赖，缺依赖/交互失败即跳过。AUR PKGBUILD 任意代码风险要求你明确同意并信任全部白名单包维护者。' \
     'systemd 保留 ProtectHome=yes；日志及跳过提醒写入 journal，可用 journalctl -u aur-whitelist-updater.service 查看。上游隐含许可条款无法自动识别。'
   if ! confirm '写入服务并启用每日 timer？'; then return 0; fi
-  if ! confirm '升级 stably-orca-bin 后按管理员空闲检查 hook 正常重启 Orca？默认关闭，须提供完整 hook。'; then
-    printf 'Orca 安全重启保持关闭。\n'
+  if ! confirm '升级 stably-orca-bin 后自动正常重启 Orca？（默认关闭；重启仅断开桌面窗口，不会中断现有 Agent）'; then
+    printf 'Orca 自动重启保持关闭。\n'
   else
-    read -r -p '管理员完整空闲检查 hook 的绝对路径（无 hook 将永远延期）: ' idle_hook
-    if [[ $idle_hook =~ ^/[A-Za-z0-9_./+-]+$ ]]; then
+    read -r -p '可选：管理员空闲检查 hook 绝对路径（直接回车表示升级后立即正常重启）: ' idle_hook || true
+    if [[ -z $idle_hook ]]; then
+      printf 'ORCA_SAFE_RELAUNCH=1\n' >"$tmp/aur-whitelist-updater.env"
+      printf '已启用 Orca 升级后自动正常重启。\n'
+    elif [[ $idle_hook =~ ^/[A-Za-z0-9_./+-]+$ ]]; then
       printf 'ORCA_SAFE_RELAUNCH=1\nORCA_SAFE_RELAUNCH_IDLE_CHECK=%s\n' "$idle_hook" >"$tmp/aur-whitelist-updater.env"
+      printf '已启用 Orca 升级后自动正常重启（使用空闲检查 hook: %s）。\n' "$idle_hook"
     else
       printf 'hook 路径无效，Orca 自动重启保持关闭。\n'
     fi
