@@ -14,19 +14,20 @@
 
 ## Orca 更新后安全重启（可选）
 
-AUR 更新器仅在包事务成功、确认 `stably-orca-bin` 确实升级后提交独立的重启检查任务，该任务再确认原 Orca 服务仍运行。功能默认关闭。向导询问是否启用时，只有提供管理员安装的完整空闲检查 hook 路径才会写入启用配置。直接运行其他系统升级工具不会触发此功能。
+AUR 更新器仅在包事务成功、确认 `stably-orca-bin` 确实升级后提交独立的重启任务（`aur-whitelist-orca-relaunch.service`），该任务再确认桌面用户下原 Orca 应用正在运行。功能默认关闭，可在运行 `arch-aur-update-wizard.sh` 时选择启用，写入 root 所有的 `/etc/aur-whitelist-updater.env`（`ORCA_SAFE_RELAUNCH=1`）。直接运行其他系统升级工具不会触发此功能。
 
-hook 是自动停止服务的必要条件。Orca 当前提供的 `agent list` 明确可能漏掉睡眠中的 agent，且不能判断普通终端命令是否仍在工作，因此本功能不使用空列表或 `done` 状态推断整体空闲。已检查本机安装版本的 CLI 规格，没有发现面向桌面应用的通用“查询所有工作并在忙时拒绝退出”的正常退出 API。安装包界面代码中存在内部 `window.api.app.quit()` 和 `updater.quitAndInstall()` 调用，但没有证据证明它们可供外部调用并完整拒绝忙碌退出，也未调用验证。systemd 的停止会向服务主进程发送 SIGTERM。hook 必须由管理员编写并安装，完整核验该桌面用户所有可能被中断的工作。项目无法验证 hook 的业务完备性，也不保证无风险。
+Orca 的后台 daemon（`orca-daemon-*.scope`）、终端宿主（`orca-terminal-host-*.scope`）和 Agent 进程（`orca_agents` slice）运行在独立的 systemd scope 中；桌面主窗口正常退出时只断开连接而不中断现有 Agent。未重启旧桌面窗口时会触发“Orca was updated on disk”弹窗且无法正常使用新版本能力。因此空闲检查 hook 为可选项：不配置 `ORCA_SAFE_RELAUNCH_IDLE_CHECK` 时，升级确认后会直接执行正常重启。
 
-hook 协议是以桌面用户身份、带 `--orca-safe-relaunch-check` 参数运行，标准输入关闭，最多等待 30 秒。退出码 `0` 表示管理员确认可重启，`1` 表示仍忙，其余退出码、超时、执行失败、hook 缺失或状态不明都会延期。hook 路径须为绝对路径，路径中的每个组件都必须是非符号链接、由 root 拥有且不可被 group/other 写入，目标文件须为可执行普通文件。该规则也拒绝用户可写目录中的符号链接，即使链接目标位于可信目录。脚本应在不能核实全部工作状态时返回非零且非 `1` 的退出码。避免只检查 Orca agent 列表。
+如需在重启前附加自定义检查，仍可在向导中提供管理员空闲检查 hook 路径（`ORCA_SAFE_RELAUNCH_IDLE_CHECK`）。hook 以桌面用户身份、带 `--orca-safe-relaunch-check` 参数运行，标准输入关闭，最多等待 30 秒：退出码 `0` 表示允许重启，`1` 表示仍忙并延期，其余退出码、超时、执行失败、hook 缺失或路径不安全都会延期（最长 24 小时）。hook 路径须为绝对路径，路径中的每个组件都必须是非符号链接、由 root 拥有且不可被 group/other 写入，目标文件须为可执行普通文件。
 
-向导把启用状态和 hook 路径写入 root 所有的 `/etc/aur-whitelist-updater.env`，更新服务需通过 `EnvironmentFile` 读取。可用 `systemctl cat aur-whitelist-updater.service` 及 `systemctl is-enabled aur-whitelist-updater.timer` 只读核验。重新运行向导时会再次询问 hook 路径。
+只有唯一活动的本地图形桌面用户和该用户下正在运行的 Orca 桌面主进程可被操作，支持两种运行方式：
 
-只有唯一活动的本地图形桌面用户和该用户下正在运行的 Orca 服务可被操作。忙碌期间及重启任务提交前都会重新确认桌面用户仍与最初相同；用户切换或状态不明时不提交任务。等待最长 24 小时。服务必须同时配置 `KillMode=process`、`SendSIGKILL=no`，并可核实 `ExitType=main` 或 `ExitType=cgroup`，否则不提交重启任务。空闲确认后只向用户 systemd 提交一个 `restart --no-block` job，systemd 负责在原进程正常退出后启动服务。检查器最多观察 120 秒，必须确认服务 active 且 MainPID 与原 PID 不同才报告成功。命令客户端超时、任务失败、残留进程、状态未知或观察超时均不报告成功；观察超时不会撤销已提交任务，任务之后仍可能完成。`KillMode=process` 不保证应用自身不会终止其子进程，采用 `ExitType=cgroup` 时残留进程可能阻止重启完成。检查与重启之间仍有竞态窗口，hook 应尽量快速复核。管理员 hook 是必要门槛，但项目无法验证其业务完备性，也不保证无风险。
+- 通过用户自启服务 `app-stably\x2dorca@autostart.service` 运行时：要求服务配置 `KillMode=process`、`SendSIGKILL=no` 及 `ExitType=main` 或 `cgroup`，否则跳过；确认后提交一次 `systemctl --user restart --no-block` 并验证新 PID。
+- 通过桌面启动器或应用自重启在临时 scope（如 `app-orca\x2dide-<pid>.scope`）运行时：通过 `orca-ide status --json` 与 `/proc` 核验唯一的桌面主进程（排除 `--type=`、`--serve`、`*.js` 等子进程/daemon），仅向该主进程发送 `SIGTERM`（永不发送 `SIGKILL`），等待其正常退出后，再通过用户 systemd 启动 `app-stably\x2dorca@autostart.service`（或回退到 `systemd-run --user --slice=app.slice` 启动 `/usr/bin/stably-orca`），最后在 120 秒内核验新 PID 且指向新的 `/opt/stably-orca/orca-ide`。
 
-本机当前没有经核实的完整空闲检查 hook，现有 Orca 用户服务也配置为 `KillMode=control-group`、`SendSIGKILL=yes`。因此功能保持不可安全启用；不要仅修改开关来绕过检查。未来管理员可先安装并模拟 hook，再按需为该用户服务配置 drop-in `[Service]` 下的 `KillMode=process` 和 `SendSIGKILL=no`，重载用户 systemd 后只读核实生效配置。服务名为 `app-stably\x2dorca@autostart.service`。
+建议在 `~/.config/systemd/user/app-stably\x2dorca@autostart.service.d/90-safe-relaunch.conf` 中为 `[Service]` 配置 `KillMode=process`、`SendSIGKILL=no`、`ExitType=main`、`TimeoutStopSec=30s`，并执行 `systemctl --user daemon-reload`。
 
-用 `journalctl -u aur-whitelist-updater.service` 查看任务提交结果，使用 `journalctl -u aur-whitelist-orca-relaunch.service` 查看延期、跳过及验证结果。该功能不会自动部署到本机。
+可用 `systemctl cat aur-whitelist-updater.service`、`systemctl is-enabled aur-whitelist-updater.timer` 只读核验服务配置；用 `journalctl -u aur-whitelist-updater.service` 查看任务提交结果，用 `journalctl -u aur-whitelist-orca-relaunch.service` 查看重启与验证日志。
 
 ## 可选：迁移 Swap
 

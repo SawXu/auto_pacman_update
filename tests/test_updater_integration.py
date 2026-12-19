@@ -47,11 +47,15 @@ class UpdaterIntegrationTests(unittest.TestCase):
         updater.update(os=fake_os, subprocess=fake_subprocess)
         updater["relaunch_orca_after_upgrade"]()
         self.assertIn("--setenv=ORCA_SAFE_RELAUNCH_IDLE_CHECK=/trusted/hook", run.call_args.args[0])
+        fake_os.environ = {"ORCA_SAFE_RELAUNCH": "1"}
+        updater["relaunch_orca_after_upgrade"]()
+        self.assertIn("--setenv=ORCA_SAFE_RELAUNCH=1", run.call_args.args[0])
+        self.assertFalse(any(arg.startswith("--setenv=ORCA_SAFE_RELAUNCH_IDLE_CHECK=") for arg in run.call_args.args[0]))
         run.side_effect = subprocess.TimeoutExpired("systemd-run", 30)
         updater["relaunch_orca_after_upgrade"]()
         fake_os.environ.clear()
         updater["relaunch_orca_after_upgrade"]()
-        self.assertEqual(run.call_count, 2)
+        self.assertEqual(run.call_count, 3)
 
     def test_extracted_run_transactions_and_relaunch(self):
         for name, installed_version, candidate_version, commit_fails, expected_relaunch in (
